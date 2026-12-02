@@ -371,7 +371,9 @@ async fn protect(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> R
     let headers = res.headers_mut();
     headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(CSP));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // Not "no-referrer": with it browsers send `Origin: null` on the board's own form
+    // posts and writes, and the same-origin check above refuses them.
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     headers.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-cache"));
     if guard.public.as_ref().is_some_and(|p| p.https) {
         headers.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
@@ -1075,6 +1077,8 @@ mod tests {
 
         let page = raw(port, get("/", host, "")).await;
         assert_eq!(status(&page), "303", "{page}");
+        // Browsers send `Origin: null` on same-origin posts under "no-referrer".
+        assert!(page.contains("referrer-policy: same-origin"), "{page}");
         assert!(page.contains("location: /login"), "{page}");
         assert_eq!(status(&raw(port, get("/api/board", host, "")).await), "401");
         assert_eq!(
