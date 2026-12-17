@@ -29,6 +29,7 @@ const state = {
   gitError: null,
   gitFilter: "all",
   gitRepo: "all",
+  gitForge: "all",
   board: null,           // last /api/board reply
   changes: null,         // change counter seen last
   task: null,            // open task id
@@ -570,6 +571,19 @@ function gitFlags(branch, repo) {
   return flags;
 }
 
+// Hosting is read from local remote URLs only; the primary remote is origin, else the first one.
+function gitForge(repo) {
+  const remotes = repo.remotes || [];
+  const primary = remotes.find((r) => r.name === "origin") || remotes[0];
+  return primary ? primary.forge : "No remote";
+}
+
+function gitRemoteText(remote) {
+  if (remote.forge === "Local") return `${remote.name} — local path`;
+  const where = [remote.forge === "Other" ? null : remote.forge, remote.host, remote.path].filter(Boolean).join(" ");
+  return `${remote.name} — ${where}`;
+}
+
 function renderGitOverview() {
   const root = $("#git-overview");
   root.hidden = !state.gitOverview;
@@ -598,12 +612,21 @@ function renderGitOverview() {
     ...["all", "Uncommitted", "Stash in repo", "Unpushed", "Unmerged", "Clean"].map((s) =>
       el("option", { value: s }, s === "all" ? "All statuses" : s)));
   statusSelect.value = state.gitFilter;
-  const visible = repos.filter((r) => state.gitRepo === "all" || r.name === state.gitRepo).flatMap((repo) =>
+  const forges = ["GitHub", "GitLab", "Forgejo", "Other", "Local", "No remote"]
+    .map((forge) => [forge, repos.filter((r) => gitForge(r) === forge).length]).filter(([, count]) => count);
+  const forge = state.gitForge || "all";
+  const forgeSelect = el("select", { class: "field", "aria-label": "Filter by Git host",
+    onchange: (e) => { state.gitForge = e.target.value; renderGitOverview(); } },
+  el("option", { value: "all" }, "All hosts"),
+    ...forges.map(([name, count]) => el("option", { value: name }, `${name} (${count})`)));
+  forgeSelect.value = forge;
+  const visible = repos.filter((r) => (state.gitRepo === "all" || r.name === state.gitRepo)
+    && (forge === "all" || gitForge(r) === forge)).flatMap((repo) =>
     repo.branches.filter((branch) => state.gitFilter === "all" || gitFlags(branch, repo).includes(state.gitFilter))
       .map((branch) => ({ repo, branch })));
   root.replaceChildren(
     el("div", { class: "git-controls" }, el("p", {}, `${repos.length} repos · ${visible.length} branches`,
-      el("small", {}, `Folder: ${data.root}`)), repoSelect, statusSelect,
+      el("small", {}, `Folder: ${data.root}`)), repoSelect, forgeSelect, statusSelect,
       el("button", { class: "btn", type: "button", onclick: loadGitOverview }, "Refresh")),
     ...data.warnings.map((w) => el("p", { class: "git-warning", role: "status" }, w)),
     ...repos.filter((r) => r.warning).map((r) => el("p", { class: "git-warning", role: "status" }, `${r.name}: ${r.warning}`)),
@@ -639,11 +662,12 @@ function renderGitOverview() {
       }
       return el("details", { class: "git-branch", ontoggle: (e) => e.currentTarget.open && loadDetails() },
         el("summary", {}, icon("branch"), el("strong", {}, branch.name),
-          el("span", { class: "git-repo" }, repo.name),
+          el("span", { class: "git-repo" }, `${repo.name} · ${gitForge(repo)}`),
           el("span", { class: "git-badges" }, ...flags.map((f) => el("span", { class: "git-badge" }, f)))),
         el("div", { class: "git-detail" },
           el("p", {}, "Worktree: ", branch.worktree || "Not checked out in the selected folder"),
           el("p", {}, "Upstream: ", branch.upstream || "Not configured"),
+          el("p", {}, "Remotes: ", (repo.remotes || []).map(gitRemoteText).join(", ") || "None configured"),
           el("p", {}, "Base: ", repo.base || "No dev/main/master branch"),
           branch.status_error ? el("p", { class: "git-warning" }, branch.status_error) : null,
           el("p", {}, `Stashes in repository: ${repo.stash_count}`), results));

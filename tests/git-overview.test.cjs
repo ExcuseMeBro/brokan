@@ -20,11 +20,17 @@ function setup(data, request = async () => ({ commits: [], todos: [] })) {
   return { root, state, renderGitOverview, gitFlags };
 }
 const data = { root: '/tmp/projects', warnings: [], repos: [{ name: 'app', base: 'dev', stash_count: 1,
+  remotes: [{ name: 'origin', forge: 'GitHub', host: 'github.com', path: 'me/app' },
+    { name: 'lab', forge: 'GitLab', host: 'gitlab.com', path: 'team/app' }],
   worktrees: ['feature — /tmp/projects/app', 'detached HEAD — /tmp/projects/detached'], branches: [
   { name: 'feature', worktree: '/tmp/projects/app', dirty: true, unpushed: true, unmerged: true,
     upstream_unknown: false, status_error: null, upstream: 'origin/feature', commits: [], todos: [] },
   { name: 'dev', worktree: '/tmp/projects/app', dirty: false, unpushed: false, unmerged: false,
     upstream_unknown: false, status_error: null, upstream: 'origin/dev', commits: [], todos: [] },
+] }, { name: 'tool', base: 'main', stash_count: 0, worktrees: [],
+  remotes: [{ name: 'origin', forge: 'Forgejo', host: 'codeberg.org', path: 'me/tool' }], branches: [
+  { name: 'main', worktree: '/tmp/projects/tool', dirty: false, unpushed: false, unmerged: false,
+    upstream_unknown: false, status_error: null, upstream: 'origin/main', commits: [], todos: [] },
 ] }] };
 
 test('menu and route are separate from board task views', () => {
@@ -48,14 +54,26 @@ test('overview renders filterable, keyboard-expandable branches and a setup stat
   const ctx = setup(data);
   ctx.renderGitOverview();
   assert.equal(ctx.root.hidden, false);
-  assert.equal(ctx.root.nodes.flatMap((n) => walk(n, (x) => x.attrs?.class === 'git-branch')).length, 2);
+  const rows = () => ctx.root.nodes.flatMap((n) => walk(n, (x) => x.attrs?.class === 'git-branch'));
+  assert.equal(rows().length, 3);
   assert.equal(ctx.root.nodes.flatMap((n) => walk(n, (x) => x.attrs?.class === 'git-worktrees')).length, 1);
   const selects = ctx.root.nodes.flatMap((n) => walk(n, (x) => x.tag === 'select'));
-  assert.equal(selects.length, 2);
+  assert.equal(selects.length, 3);
   assert.equal(selects[0].attrs['aria-label'], 'Filter Git repositories');
+  // Host filter lists only hosts present, by each repo's origin remote, with counts.
+  assert.equal(selects[1].attrs['aria-label'], 'Filter by Git host');
+  assert.deepEqual(selects[1].children.map((o) => o.children[0]), ['All hosts', 'GitHub (1)', 'Forgejo (1)']);
+  const text = (node) => walk(node, (x) => true).flatMap((x) => x.children.filter((c) => typeof c === 'string')).join(' ');
+  assert.match(text(rows()[0]), /app · GitHub/);
+  assert.match(text(rows()[0]), /origin — GitHub github\.com me\/app, lab — GitLab gitlab\.com team\/app/);
+  ctx.state.gitForge = 'Forgejo';
+  ctx.renderGitOverview();
+  assert.deepEqual(rows().map((r) => text(r).match(/tool · Forgejo/) !== null), [true]);
+  ctx.state.gitForge = 'all';
+  ctx.renderGitOverview();
   ctx.state.gitFilter = 'Unmerged';
   ctx.renderGitOverview();
-  assert.equal(ctx.root.nodes.flatMap((n) => walk(n, (x) => x.attrs?.class === 'git-branch')).length, 1);
+  assert.equal(rows().length, 1);
   ctx.state.gitData = { root: null, warnings: [], repos: [] };
   ctx.renderGitOverview();
   assert.ok(ctx.root.nodes.flatMap((n) => walk(n, (x) => x.tag === 'code')).length);

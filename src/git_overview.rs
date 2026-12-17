@@ -26,6 +26,17 @@ pub struct Repo {
     pub base: Option<String>,
     pub warning: Option<String>,
     pub worktrees: Vec<String>,
+    pub remotes: Vec<Remote>,
+}
+
+/// Where a remote is hosted, read from local Git config only (no network).
+/// Credentials, ports and schemes are never exposed.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Remote {
+    pub name: String,
+    pub forge: String,
+    pub host: Option<String>,
+    pub path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -140,6 +151,66 @@ fn worktrees(repo: &Path, root: &Path) -> Vec<(Option<String>, String)> {
     found
 }
 
+fn forge_of(host: &str) -> &'static str {
+    let host = host.to_ascii_lowercase();
+    let labels: Vec<&str> = host.split(['.', '-']).collect();
+    if host == "github.com" || host.ends_with(".github.com") || host.ends_with(".ghe.com") {
+        "GitHub"
+    } else if labels.contains(&"gitlab") {
+        "GitLab"
+    } else if host == "codeberg.org" || labels.iter().any(|l| ["forgejo", "gitea", "codeberg"].contains(l)) {
+        "Forgejo"
+    } else {
+        "Other"
+    }
+}
+
+fn parse_remote(name: &str, url: &str) -> Remote {
+    let url = url.trim();
+    let local = |name: &str| Remote { name: name.into(), forge: "Local".into(), host: None, path: None };
+    let (authority, rest) = if let Some((scheme, after)) = url.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            return local(name);
+        }
+        after.split_once('/').unwrap_or((after, ""))
+    } else if let Some((before, after)) = url.split_once(':').filter(|(before, _)| !before.contains('/')) {
+        // scp-like syntax: [user@]host:owner/repo
+        (before, after)
+    } else {
+        return local(name);
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host.starts_with('[') {
+        host.split_once(']').map_or(host, |(h, _)| h.trim_start_matches('['))
+    } else {
+        host.split(':').next().unwrap_or(host)
+    }
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return local(name);
+    }
+    let path = rest.trim_matches('/').trim_end_matches(".git").trim_matches('/');
+    Remote {
+        name: name.into(),
+        forge: forge_of(&host).into(),
+        host: Some(host),
+        path: (!path.is_empty()).then(|| path.to_string()),
+    }
+}
+
+fn remotes(repo: &Path) -> Vec<Remote> {
+    // Exit status 1 means no remotes are configured.
+    let Ok(output) = git(repo, &["config", "--get-regexp", r"^remote\..*\.url$"]) else { return Vec::new() };
+    output
+        .lines()
+        .filter_map(|line| {
+            let (key, url) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            Some(parse_remote(name, url))
+        })
+        .collect()
+}
+
 fn scan_repo(path: &Path, root: &Path) -> Result<Repo, String> {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     let local = git(
@@ -214,7 +285,7 @@ fn scan_repo(path: &Path, root: &Path) -> Result<Repo, String> {
         .into_iter()
         .map(|(branch, path)| format!("{} — {}", branch.unwrap_or_else(|| "detached HEAD".into()), path))
         .collect();
-    Ok(Repo { name, branches, stash_count, base, warning, worktrees })
+    Ok(Repo { name, branches, stash_count, base, warning, worktrees, remotes: remotes(path) })
 }
 
 pub fn scan(configured: Option<&Path>) -> Result<Overview, String> {
@@ -222,7 +293,12 @@ pub fn scan(configured: Option<&Path>) -> Result<Overview, String> {
     if !configured.is_absolute() {
         return Err("Git root must be an absolute path".into());
     }
-    let root = configured.canonicalize().map_err(|e| format!("Git root unavailable: {e}"))?;
+    let root = configured.canonicalize().map_err(|e| {
+        format!(
+            "Git root {} unavailable: {e}. Fix git_root in ~/.config/brokan/git-overview.toml, then restart Brokan.",
+            configured.display()
+        )
+    })?;
     if !root.is_dir() {
         return Err("Git root must be a directory".into());
     }
@@ -313,6 +389,35 @@ mod tests {
     fn root_requires_explicit_configuration() {
         assert!(scan(None).unwrap().root.is_none());
         assert_eq!(scan(Some(Path::new("relative"))).err().unwrap(), "Git root must be an absolute path");
+        // A stale path (e.g. after a username change) names itself and the fix.
+        let error = scan(Some(Path::new("/nonexistent-brokan-root/PROJECTS"))).err().unwrap();
+        assert!(error.contains("/nonexistent-brokan-root/PROJECTS"), "{error}");
+        assert!(error.contains("git-overview.toml"), "{error}");
+    }
+
+    #[test]
+    fn remotes_name_the_forge_without_credentials() {
+        let cases = [
+            ("https://user:secret@github.com/Owner/app.git", "GitHub", Some("github.com"), Some("Owner/app")),
+            ("git@gitlab.com:group/sub/app.git", "GitLab", Some("gitlab.com"), Some("group/sub/app")),
+            ("ssh://git@gitlab.example.org:2222/team/app.git", "GitLab", Some("gitlab.example.org"), Some("team/app")),
+            ("https://codeberg.org/me/app", "Forgejo", Some("codeberg.org"), Some("me/app")),
+            ("https://forgejo.example.net/me/app.git/", "Forgejo", Some("forgejo.example.net"), Some("me/app")),
+            ("https://git.example.net/me/app.git", "Other", Some("git.example.net"), Some("me/app")),
+            ("https://mygitlabmirror.example/me/app", "Other", Some("mygitlabmirror.example"), Some("me/app")),
+            ("/Users/me/src/app", "Local", None, None),
+            ("../app", "Local", None, None),
+            ("file:///srv/app.git", "Local", None, None),
+        ];
+        for (url, forge, host, path) in cases {
+            let remote = parse_remote("origin", url);
+            assert_eq!(
+                (remote.forge.as_str(), remote.host.as_deref(), remote.path.as_deref()),
+                (forge, host, path),
+                "{url}"
+            );
+            assert!(!format!("{remote:?}").contains("secret"));
+        }
     }
 
     #[test]
@@ -362,9 +467,12 @@ mod tests {
         assert!(init.status.success());
         run(&["remote", "add", "origin", bare.to_str().unwrap()]);
         run(&["push", "-qu", "origin", "feature"]);
+        run(&["remote", "add", "lab", "git@gitlab.com:team/project.git"]);
         fs::write(repo.join("readme"), "start\nTODO later\nMore work\n").unwrap();
         run(&["commit", "-qam", "More work"]);
         let scanned = scan(Some(temp.path())).unwrap();
+        let forges: Vec<_> = scanned.repos[0].remotes.iter().map(|r| (r.name.as_str(), r.forge.as_str())).collect();
+        assert_eq!(forges, [("origin", "Local"), ("lab", "GitLab")]);
         let feature = scanned.repos[0].branches.iter().find(|branch| branch.name == "feature").unwrap();
         assert!(!feature.upstream_unknown);
         assert!(feature.unpushed);
